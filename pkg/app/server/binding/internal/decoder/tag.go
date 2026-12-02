@@ -48,6 +48,7 @@ type TagInfo struct {
 	Skip        bool
 	Default     string
 	Options     []string
+	Explicit    bool
 	Getter      getter
 	SliceGetter sliceGetter
 }
@@ -157,9 +158,9 @@ func getFieldTagInfoByTag(field reflect.StructField, tag string) []TagInfo {
 				required = true
 			}
 		}
-		tagInfos = append(tagInfos, TagInfo{Key: tag, Value: tagValue, Options: options, Required: required, Default: defaultVal, Skip: skip})
+		tagInfos = append(tagInfos, TagInfo{Key: tag, Value: tagValue, Options: options, Required: required, Default: defaultVal, Skip: skip, Explicit: true})
 	} else {
-		tagInfos = append(tagInfos, TagInfo{Key: tag, Value: field.Name})
+		tagInfos = append(tagInfos, TagInfo{Key: tag, Value: field.Name, Explicit: true})
 	}
 
 	return tagInfos

@@ -93,6 +93,21 @@ type decoderInfo struct {
 	decoder inDecoder.Decoder
 }
 
+type bindPlan struct {
+	tag      string
+	body     bool
+	validate bool
+}
+
+var (
+	bindAllPlan         = bindPlan{body: true}
+	bindAndValidatePlan = bindPlan{body: true, validate: true}
+	bindQueryPlan       = bindPlan{tag: queryTag}
+	bindHeaderPlan      = bindPlan{tag: headerTag}
+	bindFormPlan        = bindPlan{tag: formTag}
+	bindPathPlan        = bindPlan{tag: pathTag}
+)
+
 var defaultBind = (NewDefaultBinder(nil).(*defaultBinder))
 
 func DefaultBinder() Binder {
@@ -130,10 +145,7 @@ func NewDefaultBinder(config *BindConfig) Binder {
 //
 //	obj should be a pointer.
 func BindAndValidate(req *protocol.Request, obj interface{}, pathParams param.Params) error {
-	if err := defaultBind.Bind(req, obj, pathParams); err != nil {
-		return err
-	}
-	return defaultBind.Validate(req, obj)
+	return defaultBind.bindWithPlan(req, obj, pathParams, bindAndValidatePlan)
 }
 
 // Bind binds data from *protocol.Request to obj.
@@ -141,7 +153,7 @@ func BindAndValidate(req *protocol.Request, obj interface{}, pathParams param.Pa
 //
 //	obj should be a pointer.
 func Bind(req *protocol.Request, obj interface{}, pathParams param.Params) error {
-	return defaultBind.Bind(req, obj, pathParams)
+	return defaultBind.bindWithPlan(req, obj, pathParams, bindAllPlan)
 }
 
 // Validate validates obj with "vd" tag
@@ -168,17 +180,17 @@ func (b *defaultBinder) tagCache(tag string) *sync.Map {
 	}
 }
 
-func (b *defaultBinder) bindTag(req *protocol.Request, v interface{}, params param.Params, tag string) error {
+func (b *defaultBinder) bindTag(req *protocol.Request, v interface{}, params param.Params, tag string, bindBody bool) error {
 	rv, typeID := valueAndTypeID(v)
 	if err := checkPointer(rv); err != nil {
 		return err
 	}
 	rt := dereferenceType(rv.Type())
 	if rt.Kind() != reflect.Struct {
-		return b.bindNonStruct(req, v)
+		return b.bindNonStruct(req, v, params, tag)
 	}
 
-	if len(tag) == 0 {
+	if bindBody {
 		err := b.preBindBody(req, v)
 		if err != nil {
 			return fmt.Errorf("bind body failed, err=%v", err)
@@ -208,20 +220,30 @@ func (b *defaultBinder) bindTag(req *protocol.Request, v interface{}, params par
 	return decoder(req, params, rv.Elem())
 }
 
+func (b *defaultBinder) bindWithPlan(req *protocol.Request, v interface{}, params param.Params, plan bindPlan) error {
+	if err := b.bindTag(req, v, params, plan.tag, plan.body); err != nil {
+		return err
+	}
+	if plan.validate {
+		return b.Validate(req, v)
+	}
+	return nil
+}
+
 func (b *defaultBinder) BindQuery(req *protocol.Request, v interface{}) error {
-	return b.bindTag(req, v, nil, queryTag)
+	return b.bindWithPlan(req, v, nil, bindQueryPlan)
 }
 
 func (b *defaultBinder) BindHeader(req *protocol.Request, v interface{}) error {
-	return b.bindTag(req, v, nil, headerTag)
+	return b.bindWithPlan(req, v, nil, bindHeaderPlan)
 }
 
 func (b *defaultBinder) BindPath(req *protocol.Request, v interface{}, params param.Params) error {
-	return b.bindTag(req, v, params, pathTag)
+	return b.bindWithPlan(req, v, params, bindPathPlan)
 }
 
 func (b *defaultBinder) BindForm(req *protocol.Request, v interface{}) error {
-	return b.bindTag(req, v, nil, formTag)
+	return b.bindWithPlan(req, v, nil, bindFormPlan)
 }
 
 func (b *defaultBinder) BindJSON(req *protocol.Request, v interface{}) error {
@@ -253,7 +275,12 @@ func (b *defaultBinder) Name() string {
 }
 
 func (b *defaultBinder) Bind(req *protocol.Request, v interface{}, params param.Params) error {
-	return b.bindTag(req, v, params, "")
+	return b.bindWithPlan(req, v, params, bindAllPlan)
+}
+
+// BindAndValidate binds data and validates the result using the same binding plan as Bind.
+func (b *defaultBinder) BindAndValidate(req *protocol.Request, v interface{}, params param.Params) error {
+	return b.bindWithPlan(req, v, params, bindAndValidatePlan)
 }
 
 func (b *defaultBinder) Validate(req *protocol.Request, v interface{}) error {
@@ -280,46 +307,94 @@ func (b *defaultBinder) preBindBody(req *protocol.Request, v interface{}) error 
 	}
 }
 
-func (b *defaultBinder) bindNonStruct(req *protocol.Request, v interface{}) (err error) {
+func (b *defaultBinder) bindNonStruct(req *protocol.Request, v interface{}, params param.Params, tag string) error {
+	switch tag {
+	case queryTag:
+		return b.bindValues(v, queryValues(req))
+	case formTag:
+		return b.bindValues(v, formValues(req))
+	case headerTag:
+		return b.bindValues(v, headerValues(req))
+	case pathTag:
+		return b.bindValues(v, pathValues(params))
+	}
+
 	ct := bytesconv.B2s(req.Header.ContentType())
 	switch strings.ToLower(utils.FilterContentType(ct)) {
 	case consts.MIMEApplicationJSON:
-		err = hJson.Unmarshal(req.Body(), v)
+		if req.Header.ContentLength() <= 0 {
+			return nil
+		}
+		return hJson.Unmarshal(req.Body(), v)
 	case consts.MIMEPROTOBUF:
 		msg, ok := v.(proto.Message)
 		if !ok {
 			return fmt.Errorf("%s can not implement 'proto.Message'", v)
 		}
-		err = proto.Unmarshal(req.Body(), msg)
+		return proto.Unmarshal(req.Body(), msg)
 	case consts.MIMEMultipartPOSTForm:
-		form := make(url.Values)
-		mf, err1 := req.MultipartForm()
-		if err1 == nil && mf.Value != nil {
-			for k, v := range mf.Value {
-				for _, vv := range v {
-					form.Add(k, vv)
-				}
-			}
-		}
-		b, _ := stdJson.Marshal(form)
-		err = hJson.Unmarshal(b, v)
+		return b.bindValues(v, formValues(req))
 	case consts.MIMEApplicationHTMLForm:
-		form := make(url.Values)
-		req.PostArgs().VisitAll(func(formKey, value []byte) {
-			form.Add(string(formKey), string(value))
-		})
-		b, _ := stdJson.Marshal(form)
-		err = hJson.Unmarshal(b, v)
+		return b.bindValues(v, formValues(req))
 	default:
-		// using query to decode
-		query := make(url.Values)
-		req.URI().QueryArgs().VisitAll(func(queryKey, value []byte) {
-			query.Add(string(queryKey), string(value))
-		})
-		b, _ := stdJson.Marshal(query)
-		err = hJson.Unmarshal(b, v)
+		return b.bindValues(v, queryValues(req))
 	}
-	return
+}
+
+func (b *defaultBinder) bindValues(v interface{}, values url.Values) error {
+	data, err := stdJson.Marshal(values)
+	if err != nil {
+		return err
+	}
+	return hJson.Unmarshal(data, v)
+}
+
+func queryValues(req *protocol.Request) url.Values {
+	values := make(url.Values)
+	req.URI().QueryArgs().VisitAll(func(key, value []byte) {
+		values.Add(string(key), string(value))
+	})
+	return values
+}
+
+func formValues(req *protocol.Request) url.Values {
+	values := make(url.Values)
+	req.PostArgs().VisitAll(func(key, value []byte) {
+		values.Add(string(key), string(value))
+	})
+	if mf, err := req.MultipartForm(); err == nil && mf.Value != nil {
+		for key, items := range mf.Value {
+			values[key] = append(values[key], items...)
+		}
+	}
+	if len(values) == 0 {
+		req.URI().QueryArgs().VisitAll(func(key, value []byte) {
+			values.Add(string(key), string(value))
+		})
+		return values
+	}
+	req.URI().QueryArgs().VisitAll(func(key, value []byte) {
+		if _, ok := values[string(key)]; !ok {
+			values.Add(string(key), string(value))
+		}
+	})
+	return values
+}
+
+func headerValues(req *protocol.Request) url.Values {
+	values := make(url.Values)
+	req.Header.VisitAll(func(key, value []byte) {
+		values.Add(string(key), string(value))
+	})
+	return values
+}
+
+func pathValues(params param.Params) url.Values {
+	values := make(url.Values)
+	for _, p := range params {
+		values.Add(p.Key, p.Value)
+	}
+	return values
 }
 
 var _ StructValidator = (*validator)(nil)
