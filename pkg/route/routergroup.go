@@ -81,6 +81,9 @@ type RouterGroup struct {
 	basePath string
 	engine   *Engine
 	root     bool
+	// rootGlobalPrefix is the number of Engine root middleware handlers present
+	// at the start of this group's copied handler chain.
+	rootGlobalPrefix int
 }
 
 var _ IRouter = (*RouterGroup)(nil)
@@ -94,11 +97,23 @@ func (group *RouterGroup) Use(middleware ...app.HandlerFunc) IRoutes {
 // Group creates a new router group. You should add all the routes that have common middlewares or the same path prefix.
 // For example, all the routes that use a common middleware for authorization could be grouped.
 func (group *RouterGroup) Group(relativePath string, handlers ...app.HandlerFunc) *RouterGroup {
-	return &RouterGroup{
-		Handlers: group.combineHandlers(handlers),
-		basePath: group.calculateAbsolutePath(relativePath),
-		engine:   group.engine,
+	rootGlobalPrefix := group.rootGlobalPrefix
+	if group.root {
+		rootGlobalPrefix = len(group.engine.RouterGroup.Handlers)
 	}
+	return &RouterGroup{
+		Handlers:         group.combineHandlers(handlers),
+		basePath:         group.calculateAbsolutePath(relativePath),
+		engine:           group.engine,
+		rootGlobalPrefix: rootGlobalPrefix,
+	}
+}
+
+func (group *RouterGroup) globalPrefixLength() int {
+	if group.root {
+		return len(group.Handlers)
+	}
+	return group.rootGlobalPrefix
 }
 
 // BasePath returns the base path of router group.
@@ -110,7 +125,7 @@ func (group *RouterGroup) BasePath() string {
 func (group *RouterGroup) handle(httpMethod, relativePath string, handlers app.HandlersChain) IRoutes {
 	absolutePath := group.calculateAbsolutePath(relativePath)
 	handlers = group.combineHandlers(handlers)
-	group.engine.addRoute(httpMethod, absolutePath, handlers)
+	group.engine.addRouteWithGlobalPrefix(httpMethod, absolutePath, handlers, group.globalPrefixLength())
 	return group.returnObj()
 }
 

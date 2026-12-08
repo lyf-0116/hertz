@@ -130,6 +130,10 @@ type Engine struct {
 	RouterGroup
 	trees MethodTrees
 
+	// middlewareMu protects the cumulative root middleware slice and the
+	// immutable fallback chain snapshots while middleware is added after start.
+	middlewareMu sync.RWMutex
+
 	maxParams uint16
 
 	allNoMethod app.HandlersChain
@@ -703,6 +707,10 @@ func debugPrintRoute(httpMethod, absolutePath string, handlers app.HandlersChain
 }
 
 func (engine *Engine) addRoute(method, path string, handlers app.HandlersChain) {
+	engine.addRouteWithGlobalPrefix(method, path, handlers, 0)
+}
+
+func (engine *Engine) addRouteWithGlobalPrefix(method, path string, handlers app.HandlersChain, globalPrefix int) {
 	if len(path) == 0 {
 		panic("path should not be ''")
 	}
@@ -719,7 +727,7 @@ func (engine *Engine) addRoute(method, path string, handlers app.HandlersChain) 
 		methodRouter = &router{method: method, root: &node{}}
 		engine.trees = append(engine.trees, methodRouter)
 	}
-	methodRouter.addRoute(path, handlers)
+	methodRouter.addRoute(path, handlers, globalPrefix)
 
 	// Update maxParams
 	if paramsCount := countParams(path); paramsCount > engine.maxParams {
@@ -755,11 +763,17 @@ func (engine *Engine) ServeHTTP(c context.Context, ctx *app.RequestContext) {
 		defer engine.recv(ctx)
 	}
 
+	engine.middlewareMu.RLock()
+	globalHandlers := engine.RouterGroup.Handlers
+	allNoRoute := engine.allNoRoute
+	allNoMethod := engine.allNoMethod
+	engine.middlewareMu.RUnlock()
+
 	rPath := string(ctx.Request.URI().Path())
 
 	// align with https://datatracker.ietf.org/doc/html/rfc2616#section-5.2
 	if len(ctx.Request.Host()) == 0 && ctx.Request.Header.IsHTTP11() && bytesconv.B2s(ctx.Request.Method()) != consts.MethodConnect {
-		ctx.SetHandlers(engine.Handlers)
+		ctx.SetHandlers(globalHandlers)
 		serveError(c, ctx, consts.StatusBadRequest, requiredHostBody)
 		return
 	}
@@ -773,11 +787,12 @@ func (engine *Engine) ServeHTTP(c context.Context, ctx *app.RequestContext) {
 
 	if engine.options.RemoveExtraSlash {
 		rPath = utils.CleanPath(rPath)
+		engine.syncCanonicalRequestPath(ctx, rPath)
 	}
 
 	// Follow RFC7230#section-5.3
 	if rPath == "" || rPath[0] != '/' {
-		ctx.SetHandlers(engine.Handlers)
+		ctx.SetHandlers(globalHandlers)
 		serveError(c, ctx, consts.StatusBadRequest, default400Body)
 		return
 	}
@@ -799,7 +814,7 @@ func (engine *Engine) ServeHTTP(c context.Context, ctx *app.RequestContext) {
 		value := t[i].find(rPath, paramsPointer, unescape)
 
 		if value.handlers != nil {
-			ctx.SetHandlers(value.handlers)
+			ctx.SetHandlers(engine.withCurrentGlobalHandlers(value.handlers, value.globalPrefix, globalHandlers))
 			ctx.SetFullPath(value.fullPath)
 			ctx.Next(c)
 			return
@@ -822,14 +837,40 @@ func (engine *Engine) ServeHTTP(c context.Context, ctx *app.RequestContext) {
 				continue
 			}
 			if value := tree.find(rPath, paramsPointer, unescape); value.handlers != nil {
-				ctx.SetHandlers(engine.allNoMethod)
+				ctx.SetHandlers(allNoMethod)
 				serveError(c, ctx, consts.StatusMethodNotAllowed, default405Body)
 				return
 			}
 		}
 	}
-	ctx.SetHandlers(engine.allNoRoute)
+	ctx.SetHandlers(allNoRoute)
 	serveError(c, ctx, consts.StatusNotFound, default404Body)
+}
+
+// syncCanonicalRequestPath makes the path observed by logging, auditing and
+// metrics middleware use the same CleanPath result as route matching. CleanPath
+// itself and its normalization rules remain unchanged.
+func (engine *Engine) syncCanonicalRequestPath(ctx *app.RequestContext, canonicalPath string) {
+	canonicalRequestURI := canonicalPath
+	if query := ctx.Request.URI().QueryString(); len(query) > 0 {
+		canonicalRequestURI += "?" + bytesconv.B2s(query)
+	}
+	ctx.Request.SetRequestURI(canonicalRequestURI)
+}
+
+// withCurrentGlobalHandlers replaces the root middleware prefix captured when a
+// route was registered with the engine's current cumulative global chain. This
+// keeps middleware appended after startup on the same execution path as routes
+// registered earlier. When no root middleware was appended after registration,
+// the cached chain is returned without an allocation.
+func (engine *Engine) withCurrentGlobalHandlers(cached app.HandlersChain, prefix int, current app.HandlersChain) app.HandlersChain {
+	if prefix < 0 || prefix > len(cached) || len(current) <= prefix {
+		return cached
+	}
+	merged := make(app.HandlersChain, 0, len(current)+len(cached)-prefix)
+	merged = append(merged, current...)
+	merged = append(merged, cached[prefix:]...)
+	return merged
 }
 
 func (engine *Engine) allocateContext() *app.RequestContext {
@@ -901,12 +942,16 @@ func redirectFixedPath(c *app.RequestContext, root *node, trailingSlash bool) bo
 
 // NoRoute adds handlers for NoRoute. It returns a 404 code by default.
 func (engine *Engine) NoRoute(handlers ...app.HandlerFunc) {
+	engine.middlewareMu.Lock()
+	defer engine.middlewareMu.Unlock()
 	engine.noRoute = handlers
 	engine.rebuild404Handlers()
 }
 
 // NoMethod sets the handlers called when the HTTP method does not match.
 func (engine *Engine) NoMethod(handlers ...app.HandlerFunc) {
+	engine.middlewareMu.Lock()
+	defer engine.middlewareMu.Unlock()
 	engine.noMethod = handlers
 	engine.rebuild405Handlers()
 }
@@ -924,7 +969,9 @@ func (engine *Engine) rebuild405Handlers() {
 //
 // For example, this is the right place for a logger or error management middleware.
 func (engine *Engine) Use(middleware ...app.HandlerFunc) IRoutes {
-	engine.RouterGroup.Use(middleware...)
+	engine.middlewareMu.Lock()
+	defer engine.middlewareMu.Unlock()
+	engine.RouterGroup.Handlers = append(engine.RouterGroup.Handlers, middleware...)
 	engine.rebuild404Handlers()
 	engine.rebuild405Handlers()
 	return engine

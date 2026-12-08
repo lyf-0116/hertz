@@ -94,6 +94,9 @@ type (
 		anyChild   *node
 		// isLeaf indicates that node does not have child routes
 		isLeaf bool
+		// globalPrefix is the number of root engine middleware handlers already
+		// copied into this node's handler chain when the route was registered.
+		globalPrefix int
 	}
 	kind     uint8
 	children []*node
@@ -148,13 +151,18 @@ func checkPathValid(path string) {
 }
 
 // addRoute adds a node with the given handle to the path.
-func (r *router) addRoute(path string, h app.HandlersChain) {
+func (r *router) addRoute(path string, h app.HandlersChain, globalPrefix ...int) {
 	checkPathValid(path)
 
 	var (
 		pnames []string // Param names
 		ppath  = path   // Pristine path
 	)
+
+	prefix := 0
+	if len(globalPrefix) > 0 {
+		prefix = globalPrefix[0]
+	}
 
 	if h == nil {
 		panic(fmt.Sprintf("Adding route without handler function: %v", path))
@@ -166,7 +174,7 @@ func (r *router) addRoute(path string, h app.HandlersChain) {
 		if path[i] == paramLabel {
 			j := i + 1
 
-			r.insert(path[:i], nil, skind, nilString, nil)
+			r.insert(path[:i], nil, skind, nilString, nil, prefix)
 			for ; i < lcpIndex && path[i] != '/'; i++ {
 			}
 
@@ -176,23 +184,23 @@ func (r *router) addRoute(path string, h app.HandlersChain) {
 
 			if i == lcpIndex {
 				// path node is last fragment of route path. ie. `/users/:id`
-				r.insert(path[:i], h, pkind, ppath, pnames)
+				r.insert(path[:i], h, pkind, ppath, pnames, prefix)
 				return
 			} else {
-				r.insert(path[:i], nil, pkind, nilString, pnames)
+				r.insert(path[:i], nil, pkind, nilString, pnames, prefix)
 			}
 		} else if path[i] == anyLabel {
-			r.insert(path[:i], nil, skind, nilString, nil)
+			r.insert(path[:i], nil, skind, nilString, nil, prefix)
 			pnames = append(pnames, path[i+1:])
-			r.insert(path[:i+1], h, akind, ppath, pnames)
+			r.insert(path[:i+1], h, akind, ppath, pnames, prefix)
 			return
 		}
 	}
 
-	r.insert(path, h, skind, ppath, pnames)
+	r.insert(path, h, skind, ppath, pnames, prefix)
 }
 
-func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, pnames []string) {
+func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, pnames []string, globalPrefix int) {
 	currentNode := r.root
 	if currentNode == nil {
 		panic("hertz: invalid node")
@@ -220,6 +228,7 @@ func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, 
 				currentNode.handlers = h
 				currentNode.ppath = ppath
 				currentNode.pnames = pnames
+				currentNode.globalPrefix = globalPrefix
 			}
 			currentNode.isLeaf = currentNode.children == nil && currentNode.paramChild == nil && currentNode.anyChild == nil
 		} else if lcpLen < prefixLen {
@@ -235,6 +244,7 @@ func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, 
 				currentNode.paramChild,
 				currentNode.anyChild,
 			)
+			n.globalPrefix = currentNode.globalPrefix
 			// Update parent path for all children to new node
 			for _, child := range currentNode.children {
 				child.parent = n
@@ -267,9 +277,11 @@ func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, 
 				currentNode.handlers = h
 				currentNode.ppath = ppath
 				currentNode.pnames = pnames
+				currentNode.globalPrefix = globalPrefix
 			} else {
 				// Create child node
 				n = newNode(t, search[lcpLen:], currentNode, nil, h, ppath, pnames, nil, nil)
+				n.globalPrefix = globalPrefix
 				// Only Static children could reach here
 				currentNode.children = append(currentNode.children, n)
 			}
@@ -284,6 +296,7 @@ func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, 
 			}
 			// Create child node
 			n := newNode(t, search, currentNode, nil, h, ppath, pnames, nil, nil)
+			n.globalPrefix = globalPrefix
 			switch t {
 			case skind:
 				currentNode.children = append(currentNode.children, n)
@@ -303,6 +316,7 @@ func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, 
 				currentNode.handlers = h
 				currentNode.ppath = ppath
 				currentNode.pnames = pnames
+				currentNode.globalPrefix = globalPrefix
 			}
 		}
 		return
@@ -463,6 +477,7 @@ func (r *router) find(path string, paramsPointer *param.Params, unescape bool) (
 
 	if cn != nil {
 		res.fullPath = cn.ppath
+		res.globalPrefix = cn.globalPrefix
 		for i, name := range cn.pnames {
 			(*paramsPointer)[i].Key = name
 		}
@@ -513,9 +528,10 @@ func newNode(t kind, pre string, p *node, child children, mh app.HandlersChain, 
 
 // nodeValue holds return values of (*Node).getValue method
 type nodeValue struct {
-	handlers app.HandlersChain
-	tsr      bool
-	fullPath string
+	handlers     app.HandlersChain
+	tsr          bool
+	fullPath     string
+	globalPrefix int
 }
 
 // Makes a case-insensitive lookup of the given path and tries to find a handler.
